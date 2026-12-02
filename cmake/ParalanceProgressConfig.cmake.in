@@ -1,0 +1,15 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Paralance CONFIG)
+
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+find_dependency(Indicators MODULE)
+list(POP_FRONT CMAKE_MODULE_PATH)
+
+include("${CMAKE_CURRENT_LIST_DIR}/ParalanceProgressTargets.cmake")
+target_link_libraries(
+    Paralance::progress
+    INTERFACE Indicators::Indicators)
+
+check_required_components(ParalanceProgress)

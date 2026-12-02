@@ -1,0 +1,41 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "paralance"
+version = "0.1.0"
+description = "Cost-aware concurrency for local, cluster, and C++ workloads."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "luoliheng" }]
+dependencies = [
+    "loguru",
+    "pandas",
+    "submitit",
+    "tqdm",
+]
+
+[project.urls]
+Repository = "https://github.com/Moloch0/Paralance"
+Issues = "https://github.com/Moloch0/Paralance/issues"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["src/paralance"]
+cmake.version = "CMakeLists.txt"
+ninja.version = ">=1.11"
+ninja.make-fallback = false
+sdist.include = [
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    "LICENSE",
+    "README.md",
+    "cmake/**",
+    "docs/**",
+    "include/**",
+    "src/paralance/**",
+]
+sdist.exclude = ["build/**", "src/paralance/**/__pycache__/**"]

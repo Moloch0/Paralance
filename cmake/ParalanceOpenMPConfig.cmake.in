@@ -1,0 +1,17 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Paralance CONFIG)
+find_dependency(OpenMP REQUIRED COMPONENTS CXX)
+
+if(NOT TARGET Paralance::openmp)
+    add_library(Paralance::openmp INTERFACE IMPORTED)
+    set_target_properties(
+        Paralance::openmp
+        PROPERTIES
+            INTERFACE_COMPILE_FEATURES cxx_std_20
+            INTERFACE_LINK_LIBRARIES
+                "Paralance::paralance;OpenMP::OpenMP_CXX")
+endif()
+
+check_required_components(ParalanceOpenMP)
