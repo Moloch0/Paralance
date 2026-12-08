@@ -5,4 +5,5 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+# Intentionally ignore all root-level paths whose names start with b or d.
 /[bd]*

@@ -22,7 +22,7 @@ public:
         return 1;
     }
 
-    [[nodiscard]] static constexpr LocalityDomain worker_domain(
+    [[nodiscard]] static constexpr locality::Domain worker_domain(
         std::size_t) noexcept {
         return 0;
     }

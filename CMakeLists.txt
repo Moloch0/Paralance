@@ -1,6 +1,24 @@
 cmake_minimum_required(VERSION 3.26)
 
-project(Paralance VERSION 0.1.0 LANGUAGES CXX)
+file(
+    STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml"
+    PARALANCE_VERSION_DECLARATION
+    REGEX "^[ \t]*version[ \t]*="
+    LIMIT_COUNT 1)
+if(NOT PARALANCE_VERSION_DECLARATION)
+    message(FATAL_ERROR "Paralance version is missing from pyproject.toml")
+endif()
+string(
+    REGEX REPLACE
+    "^[ \t]*version[ \t]*=[ \t]*['\"]([^'\"]+)['\"].*$"
+    "\\1"
+    PARALANCE_VERSION
+    "${PARALANCE_VERSION_DECLARATION}")
+if(PARALANCE_VERSION STREQUAL PARALANCE_VERSION_DECLARATION)
+    message(FATAL_ERROR "Could not parse Paralance version from pyproject.toml")
+endif()
+
+project(Paralance VERSION "${PARALANCE_VERSION}" LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -25,21 +43,17 @@ target_include_directories(
         $<INSTALL_INTERFACE:${PARALANCE_INSTALL_INCLUDEDIR}>)
 set_target_properties(paralance PROPERTIES EXPORT_NAME paralance)
 
-add_library(paralance_progress INTERFACE)
-add_library(Paralance::progress ALIAS paralance_progress)
-target_compile_features(paralance_progress INTERFACE cxx_std_20)
-target_link_libraries(paralance_progress INTERFACE Paralance::paralance)
-target_include_directories(
-    paralance_progress
-    INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${PARALANCE_INSTALL_INCLUDEDIR}>)
 if(Indicators_FOUND)
+    add_library(paralance_progress INTERFACE)
+    add_library(Paralance::progress ALIAS paralance_progress)
+    target_compile_features(paralance_progress INTERFACE cxx_std_20)
     target_link_libraries(
         paralance_progress
-        INTERFACE $<BUILD_INTERFACE:Indicators::Indicators>)
+        INTERFACE Paralance::paralance Indicators::Indicators)
+    target_include_directories(
+        paralance_progress
+        INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 endif()
-set_target_properties(paralance_progress PROPERTIES EXPORT_NAME progress)
 
 if(OpenMP_CXX_FOUND)
     add_library(paralance_openmp INTERFACE)
@@ -65,24 +79,13 @@ install(
     DESTINATION ${PARALANCE_INSTALL_CMAKEDIR}
     COMPONENT development)
 
-install(
-    TARGETS paralance_progress
-    EXPORT ParalanceProgressTargets
-    COMPONENT development)
-install(
-    EXPORT ParalanceProgressTargets
-    FILE ParalanceProgressTargets.cmake
-    NAMESPACE Paralance::
-    DESTINATION ${PARALANCE_PROGRESS_INSTALL_CMAKEDIR}
-    COMPONENT development)
-
 configure_package_config_file(
     cmake/ParalanceConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceConfig.cmake
     INSTALL_DESTINATION ${PARALANCE_INSTALL_CMAKEDIR})
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
+    VERSION ${PARALANCE_VERSION}
     COMPATIBILITY SameMinorVersion)
 install(
     FILES
@@ -97,7 +100,7 @@ configure_package_config_file(
     INSTALL_DESTINATION ${PARALANCE_PROGRESS_INSTALL_CMAKEDIR})
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceProgressConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
+    VERSION ${PARALANCE_VERSION}
     COMPATIBILITY SameMinorVersion)
 install(
     FILES
@@ -113,7 +116,7 @@ configure_package_config_file(
     INSTALL_DESTINATION ${PARALANCE_OPENMP_INSTALL_CMAKEDIR})
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceOpenMPConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
+    VERSION ${PARALANCE_VERSION}
     COMPATIBILITY SameMinorVersion)
 install(
     FILES

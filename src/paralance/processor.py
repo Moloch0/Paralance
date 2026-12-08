@@ -1,147 +1,157 @@
 from __future__ import annotations
 
-from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any, Callable, Generic, Literal, Optional, Protocol, TypeVar
 
-from loguru import logger
-
-from .backends.local import LocalTaskBackend
-from .core import TaskItems
-from .engine import OrderedTaskEngine
-
-if TYPE_CHECKING:
-    from .backends.submitit import SubmititSpec
+from ._core.input import TaskItems
+from .failure import TaskFailure
+from .iterator import TaskIterator
 
 
-class OrderedProcessor:
-    """Configure one ordered engine with a local or Submitit backend."""
+R = TypeVar("R")
+R_co = TypeVar("R_co", covariant=True)
 
-    def __init__(
+
+class _OrderedProcessorImplementation(Protocol[R_co]):
+    def iter_tasks(
         self,
-        task_function: Callable[..., Any],
+        task_items: TaskItems,
+    ) -> Iterator[R_co | TaskFailure]: ...
+
+
+class OrderedProcessor(Generic[R]):
+    """Ordered task processing with an explicitly selected backend."""
+
+    _backend: Literal["local", "submitit"]
+    _implementation: _OrderedProcessorImplementation[R]
+
+    def __init__(self) -> None:
+        raise TypeError(
+            "Use OrderedProcessor.local() or OrderedProcessor.submitit()."
+        )
+
+    @classmethod
+    def _from_implementation(
+        cls,
+        backend: Literal["local", "submitit"],
+        implementation: _OrderedProcessorImplementation[R],
+    ) -> OrderedProcessor[R]:
+        processor = object.__new__(cls)
+        processor._backend = backend
+        processor._implementation = implementation
+        return processor
+
+    @classmethod
+    def local(
+        cls,
+        task_function: Callable[..., R],
         *,
-        backend: Literal["local", "submitit"] = "local",
-        parallelism: Optional[int] = None,
-        raise_on_first_error: bool = False,
-        log_exceptions: bool = True,
-        persist_logs: bool = False,
-        log_dir: str = "./parallel_processor_logs",
-        run_name: Optional[str] = None,
-        executor_type: Literal["process", "thread"] = "process",
-        chunksize: Optional[int] = None,
+        parallelism: int = 16,
+        chunk_size: Optional[int] = None,
+        max_pending: Optional[int] = None,
         timeout: Optional[float] = None,
+        executor_type: Literal["process", "thread"] = "process",
         process_start_method: Literal[
             "fork",
             "spawn",
             "forkserver",
         ] = "fork",
-        submitit_spec: Optional[SubmititSpec] = None,
-    ) -> None:
-        if backend == "local":
-            resolved_parallelism = (
-                16 if parallelism is None else int(parallelism)
-            )
-            if submitit_spec is not None:
-                raise TypeError(
-                    "submitit_spec is only valid for backend='submitit'"
-                )
-            if chunksize is None:
-                resolved_chunksize = (
-                    1
-                    if timeout is not None or raise_on_first_error
-                    else 96
-                )
-            else:
-                resolved_chunksize = int(chunksize)
-            if resolved_chunksize <= 0:
-                raise ValueError("chunksize must be > 0")
-            if resolved_chunksize > 1 and timeout is not None:
-                raise ValueError(
-                    "chunksize > 1 is incompatible with per-task timeout"
-                )
-            if resolved_chunksize > 1 and raise_on_first_error:
-                raise ValueError(
-                    "chunksize > 1 delays raise_on_first_error handling"
-                )
-            backend_factory = partial(
-                LocalTaskBackend,
-                executor_type=executor_type,
-                parallelism=resolved_parallelism,
-                chunksize=resolved_chunksize,
-                timeout=timeout,
-                process_start_method=process_start_method,
-            )
-        elif backend == "submitit":
-            try:
-                from .backends.submitit import (
-                    SubmititSpec,
-                    SubmititTaskBackend,
-                )
-            except ModuleNotFoundError as exc:
-                if exc.name and exc.name.split(".", 1)[0] == "submitit":
-                    raise ImportError(
-                        "The default Paralance installation requires "
-                        "Submitit; install it with `pip install paralance`."
-                    ) from exc
-                raise
-            if (
-                executor_type != "process"
-                or chunksize not in {None, 1}
-                or timeout is not None
-                or process_start_method != "fork"
-            ):
-                raise TypeError(
-                    "Local executor options are not valid for "
-                    "backend='submitit'"
-                )
-            spec = submitit_spec or SubmititSpec()
-            if not isinstance(spec, SubmititSpec):
-                raise TypeError("submitit_spec must be a SubmititSpec instance")
-            resolved_parallelism = (
-                spec.max_array_elems
-                if parallelism is None
-                else int(parallelism)
-            )
-            if resolved_parallelism > spec.max_array_elems:
-                logger.info(
-                    "Submitit parallelism {} exceeds max_array_elems {}; "
-                    "using {}.",
-                    resolved_parallelism,
-                    spec.max_array_elems,
-                    spec.max_array_elems,
-                )
-                resolved_parallelism = spec.max_array_elems
-            backend_factory = partial(
-                SubmititTaskBackend,
-                spec,
-                parallelism=resolved_parallelism,
-            )
-        else:
-            raise ValueError(f"Unsupported backend: {backend}")
+        raise_on_first_error: bool = False,
+        log_exceptions: bool = True,
+        persist_logs: bool = False,
+        progress: bool = True,
+        log_dir: str = "./parallel_processor_logs",
+        run_name: Optional[str] = None,
+    ) -> OrderedProcessor[R]:
+        """Create an ordered processor backed by local workers."""
+        from ._backends.local.processor import LocalOrderedProcessor
 
-        if resolved_parallelism <= 0:
-            raise ValueError("parallelism must be > 0")
-
-        self.backend = backend
-        self.parallelism = resolved_parallelism
-        self.chunksize = (
-            resolved_chunksize if backend == "local" else None
-        )
-        self.engine = OrderedTaskEngine(
-            task_function=task_function,
-            backend_factory=backend_factory,
-            raise_on_first_error=bool(raise_on_first_error),
+        implementation = LocalOrderedProcessor(
+            task_function,
+            parallelism=parallelism,
+            chunk_size=chunk_size,
+            max_pending=max_pending,
+            timeout=timeout,
+            executor_type=executor_type,
+            process_start_method=process_start_method,
+            raise_on_first_error=raise_on_first_error,
             log_exceptions=log_exceptions,
             persist_logs=persist_logs,
+            progress=progress,
             log_dir=log_dir,
             run_name=run_name,
         )
+        return cls._from_implementation("local", implementation)
 
-    def execute_tasks(self, task_items: TaskItems) -> list[Any]:
-        return self.engine.execute_tasks(task_items)
+    @classmethod
+    def submitit(
+        cls,
+        task_function: Callable[..., R],
+        *,
+        folder: str | Path = "submitit_logs",
+        parameters: Optional[Mapping[str, Any]] = None,
+        array_parallelism: Optional[int] = None,
+        chunk_size: int = 1,
+        max_chunk_size: Optional[int] = None,
+        max_array_elems: int = 1888,
+        core_cap: int = 1888,
+        slurm_use_srun: bool = False,
+        slurm_command_proxy: bool = True,
+        slurm_command_proxy_dir: str | Path = (
+            "~/.local/libexec/slurm-command-proxy"
+        ),
+        slurm_bin_dir: str | Path = "/opt/gridview/slurm/bin",
+        raise_on_first_error: bool = False,
+        log_exceptions: bool = True,
+        persist_logs: bool = False,
+        progress: bool = True,
+        log_dir: str = "./parallel_processor_logs",
+        run_name: Optional[str] = None,
+    ) -> OrderedProcessor[R]:
+        """Create an ordered processor backed by Submitit arrays."""
+        from ._backends.submitit.config import _SubmititConfig
+        from ._backends.submitit.processor import SubmititOrderedProcessor
 
-    def iter_tasks(self, task_items: TaskItems) -> Iterator[Any]:
-        return self.engine.iter_tasks(task_items)
+        config_options: dict[str, Any] = {
+            "folder": folder,
+            "array_parallelism": array_parallelism,
+            "chunk_size": chunk_size,
+            "max_chunk_size": max_chunk_size,
+            "max_array_elems": max_array_elems,
+            "core_cap": core_cap,
+            "slurm_use_srun": slurm_use_srun,
+            "slurm_command_proxy": slurm_command_proxy,
+            "slurm_command_proxy_dir": slurm_command_proxy_dir,
+            "slurm_bin_dir": slurm_bin_dir,
+        }
+        if parameters is not None:
+            config_options["parameters"] = parameters
+
+        implementation = SubmititOrderedProcessor(
+            task_function,
+            config=_SubmititConfig(**config_options),
+            raise_on_first_error=raise_on_first_error,
+            log_exceptions=log_exceptions,
+            persist_logs=persist_logs,
+            progress=progress,
+            log_dir=log_dir,
+            run_name=run_name,
+        )
+        return cls._from_implementation("submitit", implementation)
+
+    @property
+    def backend(self) -> Literal["local", "submitit"]:
+        return self._backend
+
+    def iter_tasks(
+        self,
+        task_items: TaskItems,
+    ) -> TaskIterator[R | TaskFailure]:
+        return TaskIterator(self._implementation.iter_tasks(task_items))
+
+    def execute_tasks(self, task_items: TaskItems) -> list[R | TaskFailure]:
+        return list(self.iter_tasks(task_items))
 
 
 __all__ = ["OrderedProcessor"]

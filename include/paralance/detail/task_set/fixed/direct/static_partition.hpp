@@ -29,7 +29,6 @@ void static_partition(
     Observer& observer,
     Function& function,
     run_policy::CancellationToken token) {
-    observer.batch_start();
     if (tasks.count == 0) return;
     const auto requested = tasks.partitions == 0
         ? static_cast<std::size_t>(workers.effective_worker_count())
@@ -44,32 +43,48 @@ void static_partition(
         workers.dispatch(
             [&](::paralance::backend::Worker worker,
                 run_policy::CancellationToken active_token) {
-                const auto first = active_workers == 1 ? 0 : worker.slot;
-                const auto stride = active_workers == 1
-                    ? std::size_t{1}
-                    : active_workers;
                 std::size_t locally_completed{};
                 auto publish_completion = ::paralance::detail::ScopeExit(
                     [&]() noexcept {
                         completed.fetch_add(
                             locally_completed, std::memory_order_relaxed);
                     });
+                std::size_t first{};
+                std::size_t end{};
+                std::size_t stride{1};
+                if (active_workers == 1) {
+                    end = partitions;
+                } else if (
+                    tasks.assignment ==
+                    ::paralance::task_set::fixed::PartitionAssignment::cyclic) {
+                    first = worker.slot;
+                    end = partitions;
+                    stride = active_workers;
+                } else {
+                    const auto base = partitions / active_workers;
+                    const auto remainder = partitions % active_workers;
+                    first = worker.slot * base +
+                        std::min<std::size_t>(worker.slot, remainder);
+                    end = first + base +
+                        (worker.slot < remainder ? 1 : 0);
+                }
                 for (auto partition = first;
-                     partition < partitions;
+                     partition < end;
                      partition += stride) {
                     if (active_token.stop_requested()) return;
                     const auto range = partition_range(
                         tasks.count, partitions, partition);
-                    observer.scheduler_probe();
                     observer.task_start(worker.slot);
                     try {
                         ::paralance::detail::invoke_task_range(
                             function, range, worker, active_token);
                     } catch (...) {
-                        observer.task_finish(worker.slot);
+                        observer.task_finish(
+                            worker.slot, run_policy::TaskOutcome::failed);
                         throw;
                     }
-                    observer.task_finish(worker.slot);
+                    observer.task_finish(
+                        worker.slot, run_policy::TaskOutcome::completed);
                     ++locally_completed;
                 }
             },

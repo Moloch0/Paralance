@@ -21,10 +21,10 @@ namespace paralance::backend {
 
 class OpenMP;
 
-class OpenMPEpoch {
+class OpenMPRegion {
 public:
-    OpenMPEpoch(const OpenMPEpoch&) = delete;
-    OpenMPEpoch& operator=(const OpenMPEpoch&) = delete;
+    OpenMPRegion(const OpenMPRegion&) = delete;
+    OpenMPRegion& operator=(const OpenMPRegion&) = delete;
 
     [[nodiscard]] std::uint32_t worker_count() const noexcept {
         return state_->worker_count();
@@ -34,7 +34,7 @@ public:
         return worker_count();
     }
 
-    [[nodiscard]] static constexpr LocalityDomain worker_domain(
+    [[nodiscard]] static constexpr locality::Domain worker_domain(
         std::size_t) noexcept {
         return 0;
     }
@@ -48,7 +48,9 @@ public:
         Function&& function,
         run_policy::CancellationToken token = {}) {
         require_coordinator();
-        const auto active_token = token ? token : state_->token();
+        ::paralance::detail::ExecutionStopState stop_state(
+            std::move(token), state_->token());
+        const auto active_token = stop_state.token();
         active_token.throw_if_stop_requested();
         auto callback = [&](std::size_t slot) {
             const Worker worker{slot, worker_count(), 0};
@@ -69,22 +71,23 @@ public:
     }
 
 private:
-    explicit OpenMPEpoch(detail::backend::OpenMPEpochState& state) noexcept
+    explicit OpenMPRegion(
+        detail::backend::OpenMPRegionState& state) noexcept
         : state_(&state) {}
 
     void require_coordinator() const {
 #ifdef _OPENMP
         if (omp_get_thread_num() != 0) {
             throw std::logic_error(
-                "OpenMP epoch dispatch must be called by its coordinator");
+                "OpenMP region dispatch must be called by its coordinator");
         }
 #endif
         if (state_->collective_active()) {
-            throw std::logic_error("OpenMP epoch dispatch cannot be nested");
+            throw std::logic_error("OpenMP region dispatch cannot be nested");
         }
     }
 
-    detail::backend::OpenMPEpochState* state_{};
+    detail::backend::OpenMPRegionState* state_{};
     friend class OpenMP;
 };
 
@@ -121,8 +124,8 @@ public:
             throw std::logic_error(
                 "OpenMP backend cannot start inside a parallel region");
         }
-        ::paralance::detail::RunContext run_context(std::move(token));
-        detail::backend::OpenMPEpochState state(run_context);
+        ::paralance::detail::ExecutionStopState stop_state(std::move(token));
+        detail::backend::OpenMPRegionState state(stop_state);
         auto& callback = coordinator;
         const auto threads = static_cast<int>(worker_count());
 #pragma omp parallel num_threads(threads)
@@ -134,24 +137,23 @@ public:
             state.set_worker_count(
                 static_cast<std::uint32_t>(omp_get_num_threads()));
             if (worker == 0) {
-                OpenMPEpoch epoch(state);
+                OpenMPRegion region(state);
                 try {
                     state.token().throw_if_stop_requested();
-                    if constexpr (std::invocable<Coordinator&, OpenMPEpoch&>) {
-                        std::invoke(callback, epoch);
+                    if constexpr (std::invocable<Coordinator&, OpenMPRegion&>) {
+                        std::invoke(callback, region);
                     } else {
                         std::invoke(callback);
                     }
                 } catch (...) {
-                    run_context.record_exception(std::current_exception());
+                    stop_state.record_exception(std::current_exception());
                 }
                 state.finish();
             } else {
                 state.worker_loop(worker);
             }
         }
-        run_context.rethrow_if_exception();
-        if (run_context.stop_requested()) throw run_policy::Canceled{};
+        stop_state.rethrow_if_exception();
 #else
         (void)coordinator;
         (void)token;

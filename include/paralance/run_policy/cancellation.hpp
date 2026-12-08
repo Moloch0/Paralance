@@ -8,7 +8,7 @@
 #include <utility>
 
 namespace paralance::detail {
-class RunContext;
+class ExecutionStopState;
 }
 
 namespace paralance::run_policy {
@@ -59,7 +59,7 @@ private:
 
     std::shared_ptr<detail::CancellationState> state_;
     friend class CancellationSource;
-    friend class ::paralance::detail::RunContext;
+    friend class ::paralance::detail::ExecutionStopState;
 };
 
 class CancellationSource {
@@ -87,18 +87,18 @@ struct Cancellation {
 
 namespace paralance::detail {
 
-class RunContext {
+class ExecutionStopState {
 public:
-    RunContext()
+    ExecutionStopState()
         : cancellation_(
               std::make_shared<run_policy::detail::CancellationState>()) {}
 
-    explicit RunContext(run_policy::CancellationToken token)
+    explicit ExecutionStopState(run_policy::CancellationToken token)
         : cancellation_(token.state_
               ? std::move(token.state_)
               : std::make_shared<run_policy::detail::CancellationState>()) {}
 
-    RunContext(
+    ExecutionStopState(
         run_policy::CancellationToken token,
         run_policy::CancellationToken inherited) {
         if (!token.state_) {

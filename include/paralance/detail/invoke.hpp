@@ -15,7 +15,7 @@ decltype(auto) invoke_task_index(
     Function& function,
     std::size_t index,
     ::paralance::backend::Worker worker,
-    run_policy::CancellationToken token) {
+    const run_policy::CancellationToken& token) {
     if constexpr (std::invocable<
                       Function&, std::size_t, ::paralance::backend::Worker,
                       run_policy::CancellationToken>) {
@@ -44,7 +44,7 @@ decltype(auto) invoke_task_range(
     Function& function,
     task_set::fixed::Range range,
     ::paralance::backend::Worker worker,
-    run_policy::CancellationToken token) {
+    const run_policy::CancellationToken& token) {
     if constexpr (std::invocable<
                       Function&, task_set::fixed::Range, ::paralance::backend::Worker,
                       run_policy::CancellationToken>) {

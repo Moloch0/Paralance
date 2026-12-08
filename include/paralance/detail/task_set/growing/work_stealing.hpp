@@ -1,14 +1,14 @@
 #pragma once
 
-// Included by the public work-stealing header after Placement and Context have
-// been declared. Queueing and invocation machinery remain internal.
+// Included by the public work-stealing header after Placement and SpawnContext
+// have been declared. Queueing and invocation machinery remain internal.
 namespace paralance::task_set::growing::detail {
 
 template <typename Task>
 struct DynamicTask {
     Task value;
     std::size_t depth{};
-    Placement placement{};
+    locality::Placement placement{};
 };
 
 template <typename Task>
@@ -31,15 +31,26 @@ public:
     }
 
     std::size_t steal_for(
-        backend::LocalityDomain domain,
+        locality::Domain domain,
         std::size_t maximum,
         std::vector<value_type>& output) {
         std::lock_guard lock(mutex_);
         std::size_t stolen{};
         while (!tasks_.empty() && stolen < maximum) {
-            if (!tasks_.front().placement.allows(domain)) break;
-            output.push_back(std::move(tasks_.front()));
-            tasks_.pop_front();
+            auto selected = tasks_.end();
+            for (const auto locality_class : {
+                     locality::Class::preferred,
+                     locality::Class::unplaced,
+                     locality::Class::remote}) {
+                selected = std::find_if(
+                    tasks_.begin(), tasks_.end(), [&](const auto& task) {
+                        return task.placement.classify(domain) == locality_class;
+                    });
+                if (selected != tasks_.end()) break;
+            }
+            if (selected == tasks_.end()) break;
+            output.push_back(std::move(*selected));
+            tasks_.erase(selected);
             ++stolen;
         }
         return stolen;
@@ -64,52 +75,78 @@ public:
 
     std::size_t push(value_type task) {
         std::lock_guard lock(mutex_);
-        tasks_.push_back(std::move(task));
-        return tasks_.size();
+        if (task.placement.has_preference()) {
+            preferred_[task.placement.preferred_domain].push_back(
+                std::move(task));
+        } else {
+            unplaced_.push_back(std::move(task));
+        }
+        return ++size_;
     }
 
     [[nodiscard]] std::optional<value_type> pop_for(
-        backend::LocalityDomain domain) {
+        locality::Domain domain,
+        bool allow_remote) {
         std::lock_guard lock(mutex_);
-        const auto take = [&](bool preferred_only)
+        const auto take = [&](auto& queue, locality::Class locality_class)
             -> std::optional<value_type> {
-            for (auto iterator = tasks_.begin(); iterator != tasks_.end();
+            for (auto iterator = queue.begin(); iterator != queue.end();
                  ++iterator) {
-                if (!iterator->placement.allows(domain)) continue;
-                if (preferred_only && !iterator->placement.prefers(domain)) {
+                if (iterator->placement.classify(domain) != locality_class) {
                     continue;
                 }
                 value_type task = std::move(*iterator);
-                tasks_.erase(iterator);
+                queue.erase(iterator);
+                --size_;
                 return task;
             }
             return std::nullopt;
         };
-        if (auto task = take(true)) return task;
-        return take(false);
+        if (domain < preferred_.size()) {
+            if (auto task = take(
+                    preferred_[domain], locality::Class::preferred)) {
+                return task;
+            }
+        }
+        if (auto task = take(unplaced_, locality::Class::unplaced)) {
+            return task;
+        }
+        if (!allow_remote) return std::nullopt;
+        for (std::size_t source = 0; source < preferred_.size(); ++source) {
+            if (source == domain) continue;
+            if (auto task = take(
+                    preferred_[source], locality::Class::remote)) {
+                return task;
+            }
+        }
+        return std::nullopt;
     }
 
     std::size_t clear() noexcept {
         std::lock_guard lock(mutex_);
-        const auto count = tasks_.size();
-        tasks_.clear();
+        const auto count = size_;
+        for (auto& queue : preferred_) queue.clear();
+        unplaced_.clear();
+        size_ = 0;
         return count;
     }
 
 private:
     std::mutex mutex_;
-    std::deque<value_type> tasks_;
+    std::array<std::deque<value_type>, 64> preferred_;
+    std::deque<value_type> unplaced_;
+    std::size_t size_{};
 };
 
 template <typename Execute, typename Task>
 void invoke_dynamic_task(
     Execute& execute,
     Task& task,
-    Context<Task>& context) {
-    if constexpr (std::invocable<Execute&, Task&, Context<Task>&>) {
+    SpawnContext<Task>& context) {
+    if constexpr (std::invocable<Execute&, Task&, SpawnContext<Task>&>) {
         std::invoke(execute, task, context);
     } else if constexpr (std::invocable<
-                             Execute&, const Task&, Context<Task>&>) {
+                             Execute&, const Task&, SpawnContext<Task>&>) {
         std::invoke(execute, static_cast<const Task&>(task), context);
     } else if constexpr (std::invocable<Execute&, Task&>) {
         std::invoke(execute, task);
@@ -117,8 +154,8 @@ void invoke_dynamic_task(
         std::invoke(execute, static_cast<const Task&>(task));
     } else {
         static_assert(
-            std::invocable<Execute&, Task&, Context<Task>&>,
-            "dynamic execute must accept task and optional Context");
+            std::invocable<Execute&, Task&, SpawnContext<Task>&>,
+            "dynamic execute must accept task and optional SpawnContext");
     }
 }
 

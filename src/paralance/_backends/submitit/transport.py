@@ -1,4 +1,4 @@
-"""Low-level Submitit transport for planned task groups."""
+"""Low-level Submitit and Slurm communication for one array at a time."""
 
 from __future__ import annotations
 
@@ -6,61 +6,25 @@ import io
 import os
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+import threading
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Optional, Union
 
 import submitit
 from submitit.core import utils as submitit_core_utils
 from submitit.helpers import as_completed as submitit_as_completed
 
-from .scheduling import TaskGroupRequest, run_task_group
+from ..._core.invocation import BatchRequest, execute_task_batch
+from .config import _SubmititConfig
 
 
-DEFAULT_MAX_ARRAY_ELEMS = 1000
-
-
-@dataclass
-class SubmititSpec:
-    """Slurm transport and resource configuration only."""
-
-    folder: Union[str, Path] = "submitit_logs"
-    parameters: Dict[str, Any] = field(default_factory=dict)
-    max_array_elems: int = DEFAULT_MAX_ARRAY_ELEMS
-    core_cap: int = DEFAULT_MAX_ARRAY_ELEMS
-    slurm_use_srun: bool = False
-    slurm_command_proxy: bool = False
-    slurm_command_proxy_dir: Union[str, Path] = (
-        "~/.local/libexec/slurm-command-proxy"
-    )
-    slurm_bin_dir: Union[str, Path] = "/opt/gridview/slurm/bin"
-
-    def __post_init__(self) -> None:
-        parameters = self.parameters
-        if (
-            isinstance(parameters, tuple)
-            and len(parameters) == 1
-            and isinstance(parameters[0], Mapping)
-        ):
-            parameters = parameters[0]
-        if not isinstance(parameters, Mapping):
-            raise TypeError("SubmititSpec.parameters must be a mapping.")
-        self.parameters = dict(parameters)
-        self.max_array_elems = int(self.max_array_elems)
-        self.core_cap = int(self.core_cap)
-        if self.max_array_elems <= 0:
-            raise ValueError("SubmititSpec.max_array_elems must be > 0.")
-        if self.core_cap <= 0:
-            raise ValueError("SubmititSpec.core_cap must be > 0.")
-
-
-def _enable_slurm_command_proxy(spec: SubmititSpec) -> None:
-    proxy_dir = Path(spec.slurm_command_proxy_dir).expanduser().resolve()
-    slurm_bin_dir = Path(spec.slurm_bin_dir).expanduser().resolve()
-    if spec.slurm_use_srun:
+def _enable_slurm_command_proxy(config: _SubmititConfig) -> None:
+    proxy_dir = Path(config.slurm_command_proxy_dir).expanduser().resolve()
+    slurm_bin_dir = Path(config.slurm_bin_dir).expanduser().resolve()
+    if config.slurm_use_srun:
         raise ValueError(
-            "SubmititSpec.slurm_use_srun must remain False when "
+            "slurm_use_srun must remain False when "
             "slurm_command_proxy=True."
         )
 
@@ -91,12 +55,14 @@ def _enable_slurm_command_proxy(spec: SubmititSpec) -> None:
 
 
 class _InterruptibleCommandFunction:
+    """Submitit command runner that terminates proxy clients on interrupts."""
+
     def __init__(
         self,
-        command: List[str],
+        command: list[str],
         verbose: bool = True,
         cwd: Optional[Union[str, Path]] = None,
-        env: Optional[Dict[str, str]] = None,
+        env: Optional[dict[str, str]] = None,
     ) -> None:
         if not isinstance(command, list):
             raise TypeError("The command must be provided as a list")
@@ -111,15 +77,19 @@ class _InterruptibleCommandFunction:
             return
         try:
             process.terminate()
+        except OSError:
+            return
+        try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             try:
                 process.kill()
+            except OSError:
+                return
+            try:
                 process.wait(timeout=1)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        except OSError:
-            pass
+            except subprocess.TimeoutExpired:
+                return
 
     def __call__(self, *args: Any, **kwargs: Any) -> str:
         full_command = (
@@ -169,70 +139,107 @@ class _InterruptibleCommandFunction:
         return stdout
 
 
-class SubmititTaskExecutor:
-    """Map already planned task groups to Slurm array elements."""
+class SubmititTransport:
+    """Submit planned task batches as explicit Submitit arrays."""
 
-    def __init__(self, spec: SubmititSpec, *, parallelism: int) -> None:
-        self.spec = spec
-        self.parallelism = int(parallelism)
-        if self.parallelism <= 0:
-            raise ValueError("parallelism must be > 0")
-        if self.parallelism > spec.max_array_elems:
-            raise ValueError(
-                "parallelism cannot exceed "
-                "SubmititSpec.max_array_elems"
-            )
-        if spec.slurm_command_proxy:
-            _enable_slurm_command_proxy(spec)
-        folder = str(Path(spec.folder).expanduser())
+    def __init__(self, config: _SubmititConfig) -> None:
+        self.config = config
+        if config.slurm_command_proxy:
+            _enable_slurm_command_proxy(config)
+
+        folder = str(Path(config.folder).expanduser())
         Path(folder).mkdir(parents=True, exist_ok=True)
         self._executor = submitit.AutoExecutor(folder=folder)
         self._executor.update_parameters(
-            **spec.parameters,
-            slurm_use_srun=spec.slurm_use_srun,
+            **config.parameters,
+            slurm_use_srun=config.slurm_use_srun,
         )
         self._jobs: list[submitit.Job] = []
+        self._result_cache: dict[int, tuple[bool, Any]] = {}
+        self._result_lock = threading.Lock()
         self._closed = False
 
-    def submit(
+    def submit_array(
         self,
-        requests: Sequence[TaskGroupRequest],
+        requests: Sequence[BatchRequest],
+        *,
+        array_parallelism: int,
     ) -> list[submitit.Job]:
         if self._closed:
             raise RuntimeError("Cannot submit after shutdown().")
-        if len(requests) > self.spec.max_array_elems:
+        if len(requests) > self.config.max_array_elems:
             raise ValueError(
-                "The task plan contains more groups than one Submitit "
-                "array can contain."
+                "One Submitit array cannot contain more than "
+                "max_array_elems task batches."
             )
         if not requests:
             return []
 
-        self._executor.update_parameters(
-            slurm_array_parallelism=min(
-                self.parallelism,
-                len(requests),
-            )
+        resolved_parallelism = min(
+            max(1, int(array_parallelism)),
+            len(requests),
         )
-        try:
-            submitted = list(
-                self._executor.map_array(run_task_group, requests)
-            )
-        except BaseException:
-            raise
-
-        self._jobs.extend(submitted)
-        return submitted
+        self._executor.update_parameters(
+            slurm_array_parallelism=resolved_parallelism
+        )
+        jobs = list(
+            self._executor.map_array(execute_task_batch, requests)
+        )
+        self._jobs.extend(jobs)
+        return jobs
 
     @staticmethod
     def iter_completed(
         jobs: Iterable[submitit.Job],
-    ) -> Iterator[submitit.Job]:
+    ) -> Iterable[submitit.Job]:
         yield from submitit_as_completed(list(jobs))
 
-    @staticmethod
-    def result(job: submitit.Job) -> Any:
-        return job.result()
+    def result(self, job: submitit.Job) -> Any:
+        key = id(job)
+        with self._result_lock:
+            cached = self._result_cache.get(key)
+        if cached is not None:
+            ok, value = cached
+            if ok:
+                return value
+            raise value
+
+        original_timeout = None
+        timeout_overridden = False
+        try:
+            try:
+                result_pickle = job.paths.result_pickle
+                state = str(job.state).strip().upper()
+                if (
+                    not result_pickle.exists()
+                    and state.startswith("CANCELLED")
+                ):
+                    original_timeout = getattr(
+                        job,
+                        "_results_timeout_s",
+                        None,
+                    )
+                    if original_timeout is not None:
+                        job._results_timeout_s = 0
+                        timeout_overridden = True
+            except Exception:
+                pass
+
+            value = job.result()
+            cached = (True, value)
+        except Exception as exc:
+            cached = (False, exc)
+        finally:
+            if timeout_overridden:
+                job._results_timeout_s = original_timeout
+
+        with self._result_lock:
+            self._result_cache[key] = cached
+
+        ok, value = cached
+        if ok:
+            return value
+        raise value
 
     @staticmethod
     def cancel(jobs: Iterable[submitit.Job]) -> None:
@@ -248,8 +255,11 @@ class SubmititTaskExecutor:
                 pass
 
     def release(self, jobs: Iterable[submitit.Job]) -> None:
-        released = {id(job) for job in jobs}
+        released = {id(job) for job in tuple(jobs)}
         self._jobs = [job for job in self._jobs if id(job) not in released]
+        with self._result_lock:
+            for key in released:
+                self._result_cache.pop(key, None)
 
     def shutdown(self, *, wait: bool = False) -> None:
         if self._closed:
@@ -258,13 +268,16 @@ class SubmititTaskExecutor:
         if wait:
             for job in self._jobs:
                 try:
-                    job.result()
+                    self.result(job)
                 except Exception:
                     pass
+        self._jobs.clear()
+        with self._result_lock:
+            self._result_cache.clear()
 
 
-def job_info(job: Any) -> Dict[str, Any]:
-    info: Dict[str, Any] = {"job_id": getattr(job, "job_id", None)}
+def job_info(job: Any) -> dict[str, Any]:
+    info: dict[str, Any] = {"job_id": getattr(job, "job_id", None)}
     state = getattr(job, "state", None)
     try:
         info["state"] = state() if callable(state) else state
@@ -281,8 +294,4 @@ def job_info(job: Any) -> Dict[str, Any]:
     return info
 
 
-__all__ = [
-    "SubmititTaskExecutor",
-    "SubmititSpec",
-    "job_info",
-]
+__all__ = ["SubmititTransport", "job_info"]

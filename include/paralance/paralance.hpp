@@ -5,6 +5,7 @@
 #include "paralance/backend/serial.hpp"
 #include "paralance/backend/worker.hpp"
 #include "paralance/backend/worker_local.hpp"
+#include "paralance/locality.hpp"
 #include "paralance/run.hpp"
 #include "paralance/run_policy/cancellation.hpp"
 #include "paralance/run_policy/observation.hpp"

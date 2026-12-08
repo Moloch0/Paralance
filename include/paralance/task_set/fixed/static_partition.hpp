@@ -1,16 +1,20 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace paralance::task_set::fixed {
 
+enum class PartitionAssignment : std::uint8_t {
+    block,
+    cyclic,
+};
+
 struct StaticPartition {
     std::size_t count{};
-    // Zero means one partition per active backend worker. Partitions are
-    // assigned deterministically by worker slot rather than dynamically
-    // claimed through a shared cursor.
     std::size_t partitions{};
     std::size_t minimum_parallel_size{1};
+    PartitionAssignment assignment{PartitionAssignment::block};
 };
 
 }  // namespace paralance::task_set::fixed

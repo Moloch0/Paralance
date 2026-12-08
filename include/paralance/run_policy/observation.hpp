@@ -14,21 +14,24 @@
 
 namespace paralance::run_policy {
 
+enum class TaskOutcome : std::uint8_t {
+    completed,
+    failed,
+};
+
 template <typename T>
 concept Observer = requires {
     typename std::bool_constant<static_cast<bool>(T::enabled)>;
 } && requires(
     T& observer,
     const T& constant,
-    std::size_t worker,
-    std::uint64_t probes) {
+    std::size_t worker) {
     { observer.batch_start() } noexcept;
+    { constant.batch_finish() } noexcept -> std::same_as<RunReport>;
     { observer.execute_start() } noexcept;
     { observer.execute_finish() } noexcept;
     { observer.task_start(worker) } noexcept;
-    { observer.task_finish(worker) } noexcept;
-    { observer.scheduler_probe(probes) } noexcept;
-    { constant.finish() } -> std::same_as<RunReport>;
+    { observer.task_finish(worker, TaskOutcome::completed) } noexcept;
 };
 
 template <typename T>
@@ -54,12 +57,11 @@ public:
     static constexpr bool enabled = false;
     explicit NullObservation(std::uint32_t) noexcept {}
     void batch_start() noexcept {}
+    [[nodiscard]] RunReport batch_finish() const noexcept { return {}; }
     void execute_start() noexcept {}
     void execute_finish() noexcept {}
     void task_start(std::size_t) noexcept {}
-    void task_finish(std::size_t) noexcept {}
-    void scheduler_probe(std::uint64_t = 1) noexcept {}
-    [[nodiscard]] RunReport finish() const noexcept { return {}; }
+    void task_finish(std::size_t, TaskOutcome) noexcept {}
 };
 
 }  // namespace detail
@@ -81,7 +83,6 @@ public:
         max_task_ns_.store(0, std::memory_order_relaxed);
         active_callbacks_.store(0, std::memory_order_relaxed);
         peak_concurrency_.store(0, std::memory_order_relaxed);
-        scheduler_probes_.store(0, std::memory_order_relaxed);
         execute_begin_ = {};
         execute_wall_ns_ = 0;
         wall_begin_ = Clock::now();
@@ -99,19 +100,17 @@ public:
         update_max(peak_concurrency_, active);
     }
 
-    void task_finish(std::size_t worker) noexcept {
+    void task_finish(std::size_t worker, TaskOutcome outcome) noexcept {
         const auto duration = elapsed_ns(task_begin_[worker]);
         active_callbacks_.fetch_sub(1, std::memory_order_relaxed);
         detail::saturating_add(worker_active_ns_[worker], duration);
-        tasks_completed_.fetch_add(1, std::memory_order_relaxed);
         update_max(max_task_ns_, duration);
+        if (outcome == TaskOutcome::completed) {
+            tasks_completed_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
-    void scheduler_probe(std::uint64_t count = 1) noexcept {
-        scheduler_probes_.fetch_add(count, std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] RunReport finish() const noexcept {
+    [[nodiscard]] RunReport batch_finish() const noexcept {
         RunReport report;
         report.worker_capacity = worker_capacity_;
         if (!started_) return report;
@@ -121,8 +120,6 @@ public:
             std::memory_order_relaxed);
         report.max_task_ns = max_task_ns_.load(std::memory_order_relaxed);
         report.peak_concurrency = peak_concurrency_.load(
-            std::memory_order_relaxed);
-        report.scheduler_probes = scheduler_probes_.load(
             std::memory_order_relaxed);
         for (const auto active : worker_active_ns_) {
             detail::saturating_add(report.active_ns, active);
@@ -160,7 +157,6 @@ private:
     std::atomic<std::uint64_t> max_task_ns_{};
     std::atomic<std::uint32_t> active_callbacks_{};
     std::atomic<std::uint32_t> peak_concurrency_{};
-    std::atomic<std::uint64_t> scheduler_probes_{};
 };
 
 }  // namespace paralance::run_policy

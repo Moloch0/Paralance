@@ -249,26 +249,24 @@ public:
         : metrics_(storage_slots, effective_capacity), progress_(progress) {}
 
     void batch_start() noexcept { metrics_.batch_start(); }
+    [[nodiscard]] RunReport batch_finish() const noexcept {
+        return metrics_.batch_finish();
+    }
     void execute_start() noexcept { metrics_.execute_start(); }
     void execute_finish() noexcept { metrics_.execute_finish(); }
     void task_start(std::size_t worker) noexcept {
         metrics_.task_start(worker);
     }
-    void task_finish(std::size_t worker) noexcept {
-        metrics_.task_finish(worker);
-        try {
-            progress_.increment();
-        } catch (...) {
-            // Progress reporting must never terminate worker execution.
+    void task_finish(std::size_t worker, TaskOutcome outcome) noexcept {
+        metrics_.task_finish(worker, outcome);
+        if (outcome == TaskOutcome::completed) {
+            try {
+                progress_.increment();
+            } catch (...) {
+                // Progress reporting must never terminate worker execution.
+            }
         }
     }
-    void scheduler_probe(std::uint64_t count = 1) noexcept {
-        metrics_.scheduler_probe(count);
-    }
-    [[nodiscard]] RunReport finish() const noexcept {
-        return metrics_.finish();
-    }
-
 private:
     Metrics metrics_;
     ProgressBar& progress_;

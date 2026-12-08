@@ -6,8 +6,12 @@ default dependency. The C++20 part is header-only.
 
 ## Python
 
+The PEP 517 build contract is owned by `scikit-build-core`; CMake owns the C++
+headers and installed CMake package metadata. Ninja is the preferred local
+executor, but it is not part of Paralance's public package contract.
+
 ```bash
-pip install .
+python -m pip install .
 ```
 
 The Python wheel also installs Paralance's C++ headers and CMake package
@@ -18,32 +22,69 @@ For an editable development install:
 
 ```bash
 conda activate lightning_env
-python -m pip install -e .
+python -m pip install "scikit-build-core>=1.0" "cmake>=3.26" "ninja>=1.11" build
+unset CMAKE_ARGS
+python -m pip install --no-build-isolation -e .
 ```
 
 Python source changes are visible immediately through the editable install.
 Paralance's C++ API is header-only, but its installed headers and CMake package
-are build artifacts. After changing them, refresh this editable installation
-and then rebuild native consumers such as `nRMSD-short-align`.
+metadata are build artifacts. After changing headers, CMake install rules,
+`pyproject.toml`, or package mappings, rerun the editable-install command and
+then rebuild native consumers such as `nRMSD-short-align`. A direct CMake build
+does not refresh the artifacts used by the editable Python installation.
+
+The canonical release frontend is `python -m build`. It verifies the
+source-to-sdist-to-wheel path rather than building a wheel directly from the
+working tree:
+
+```bash
+unset CMAKE_ARGS
+python -m build -Ccmake.build-type=Release
+```
+
+Inspect and install the resulting artifacts in a clean environment before a
+release. In particular, verify the Python package, `py.typed`, C++ headers, and
+the `Paralance`, `ParalanceOpenMP`, and `ParalanceProgress` CMake packages.
 
 ```python
 from paralance import OrderedProcessor
 
-processor = OrderedProcessor(
+processor = OrderedProcessor.local(
     task_function=task_function,
-    backend="local",
     parallelism=16,
 )
 results = processor.execute_tasks(task_items)
 ```
 
+Submitit uses the same processor API with backend-specific construction:
+
+```python
+processor = OrderedProcessor.submitit(
+    task_function=task_function,
+    folder="submitit_jobs",
+    parameters={
+        "slurm_partition": "normal",
+        "timeout_min": 120,
+        "cpus_per_task": 4,
+        "mem_gb": 16,
+    },
+    array_parallelism=100,
+)
+```
+
 ## C++
 
-Paralance's C++ model has three independent dimensions:
+Paralance's C++ model has two execution operands and optional run modifiers:
 
-- `task_set` decides how the next task is found;
-- `backend` supplies workers;
-- `run_policy` adds cancellation, observation, or reporting.
+- `task_set` defines the work shape, claim rule, and any reusable scheduling
+  state;
+- `backend` supplies workers and backend-native execution;
+- optional run policies add cancellation, observation, or reporting to one
+  run.
+
+There is no separate generic state-storage layer. Stateful task sets own the
+plans and storage they reuse across runs.
 
 ```cmake
 find_package(Paralance CONFIG REQUIRED)
@@ -101,7 +142,8 @@ See [docs/cpp/api.md](docs/cpp/api.md) and
 [docs/cpp/implementation.md](docs/cpp/implementation.md).
 
 For a direct CMake build, use a preset. CMake and Ninja paths do not need to be
-written into the project:
+written into the project. This lower-level path validates CMake targets and
+install rules; it does not replace the PEP 517 distribution build:
 
 ```bash
 cmake --preset development
@@ -111,8 +153,13 @@ cmake --build --preset development
 ## Source layout
 
 ```text
-src/paralance/                 Python package
-include/paralance/task_set/    task-set models and schedulers
+src/paralance/processor.py     Unified public Python processor API
+src/paralance/failure.py       Public task-failure value
+src/paralance/iterator.py      Closable public task iterator
+src/paralance/_core/           Shared input, batching, result, and recording logic
+src/paralance/_backends/local/ Local planning, execution, worker, and processor
+src/paralance/_backends/submitit/ Submitit planning, execution, and transport
+include/paralance/task_set/    work models and task-set algorithms
 include/paralance/backend/     worker providers
 include/paralance/run_policy/  optional run capabilities
 include/paralance/utility/     independent utilities

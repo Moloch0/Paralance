@@ -107,10 +107,10 @@ public:
     ConstrainedAdmission& operator=(const ConstrainedAdmission&) = delete;
 
     void reserve(std::size_t tasks, std::size_t conflict_keys = 0) {
-        scheduler_.reserve(tasks, conflict_keys);
+        state_.reserve(tasks, conflict_keys);
     }
 
-    void reset() { scheduler_.reset(); }
+    void reset() { state_.reset(); }
 
     template <typename Backend, typename Score, typename ConflictKeys,
               typename Request, typename Admission, typename Observer,
@@ -125,7 +125,7 @@ public:
         Observer& observer,
         Execute&& function,
         run_policy::CancellationToken token = {}) {
-        return scheduler_.execute(
+        return state_.execute(
             workers, count, std::forward<Score>(score),
             std::forward<ConflictKeys>(conflicts),
             std::forward<Request>(request), admission, observer,
@@ -133,7 +133,8 @@ public:
     }
 
 private:
-    ::paralance::detail::task_set::fixed::admission::Scheduler scheduler_;
+    ::paralance::detail::task_set::fixed::admission::ConstrainedAdmissionState
+        state_;
 };
 
 }  // namespace paralance::task_set::fixed

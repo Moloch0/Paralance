@@ -3,7 +3,7 @@
 #include "paralance/backend/worker.hpp"
 #include "paralance/detail/common.hpp"
 #include "paralance/detail/invoke.hpp"
-#include "paralance/detail/task_set/workspace.hpp"
+#include "paralance/detail/single_run_guard.hpp"
 #include "paralance/run_policy/observation.hpp"
 #include "paralance/run_policy/cancellation.hpp"
 
@@ -188,13 +188,14 @@ private:
 };
 
 
-class Scheduler : public ::paralance::detail::task_set::Workspace {
+class ConstrainedAdmissionState {
 public:
-    Scheduler() = default;
+    ConstrainedAdmissionState() = default;
 
     void reserve(
         std::size_t tasks,
         std::size_t distinct_conflict_keys = 0) {
+        ::paralance::detail::SingleRunGuard run_guard(active_run_);
         metadata_.reserve(tasks);
         ready_.reserve(tasks);
         states_.reserve(tasks);
@@ -207,7 +208,7 @@ public:
     }
 
     void reset() {
-        auto run_guard = begin_run();
+        ::paralance::detail::SingleRunGuard run_guard(active_run_);
         metadata_.clear();
         key_indices_.clear();
         key_occurrences_.clear();
@@ -247,7 +248,14 @@ public:
 
 private:
     enum class TaskState : std::uint8_t {
-        ready, conflict_wait, admission_wait, running, complete
+        ready,
+        conflict_wait,
+        admission_wait,
+        claimed,
+        running,
+        complete,
+        failed,
+        canceled,
     };
 
     struct TaskMetadata {
@@ -265,6 +273,16 @@ private:
             if (left.score != right.score) return left.score < right.score;
             return left.task > right.task;
         }
+    };
+
+    struct ConstrainedRunState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::size_t active{};
+        std::size_t completed{};
+        std::uint64_t completion_epoch{};
+        std::atomic<std::uint64_t> deferrals{};
+        std::atomic<bool> failed{};
     };
 
     template <typename Execute>
@@ -300,7 +318,7 @@ private:
         Execute&& execute,
         Observer& observer,
         run_policy::CancellationToken token) {
-        auto run_guard = begin_run();
+        ::paralance::detail::SingleRunGuard run_guard(active_run_);
         using RequestValue = std::remove_cvref_t<decltype(
             std::invoke(request, std::size_t{}))>;
         static_assert(noexcept(admission.try_acquire(
@@ -325,15 +343,9 @@ private:
             }
         });
 
-        observer.batch_start();
         ::paralance::task_set::fixed::ConstrainedRunReport empty;
         empty.worker_capacity = workers.effective_worker_count();
-        if (task_count == 0) {
-            if constexpr (Observer::enabled) {
-                static_cast<run_policy::RunReport&>(empty) = observer.finish();
-            }
-            return empty;
-        }
+        if (task_count == 0) return empty;
 
         metadata_.resize(task_count);
         for (auto& item : metadata_) item.keys.clear();
@@ -414,13 +426,7 @@ private:
         auto& active_keys = active_keys_;
         ++metadata_generation_;
 
-        std::mutex scheduler_mutex;
-        std::condition_variable scheduler_changed;
-        std::size_t running{};
-        std::size_t completed{};
-        std::uint64_t completion_epoch{};
-        std::atomic<std::uint64_t> deferrals{};
-        std::atomic<bool> failed{};
+        ConstrainedRunState run_state;
 
         const auto requeue_admission_waiters = [&] {
             std::uint64_t available{};
@@ -433,6 +439,20 @@ private:
                 TaskState::ready, push_ready);
         };
 
+        const auto normalize_unfinished = [&] {
+            std::lock_guard lock(run_state.mutex);
+            for (auto& state : states) {
+                if (state != TaskState::complete &&
+                    state != TaskState::failed) {
+                    state = TaskState::canceled;
+                }
+            }
+            ready.clear();
+            for (auto& waiters : conflict_waiters) waiters.clear();
+            std::fill(blocker_count.begin(), blocker_count.end(), 0);
+            std::fill(active_keys.begin(), active_keys.end(), false);
+        };
+
         try {
             observer.execute_start();
             workers.dispatch(
@@ -441,11 +461,12 @@ private:
                 while (true) {
                     std::size_t selected = task_count;
                     {
-                        std::unique_lock lock(scheduler_mutex);
+                        std::unique_lock lock(run_state.mutex);
                         while (selected == task_count) {
                             if (active_token.stop_requested() ||
-                                failed.load(std::memory_order_relaxed) ||
-                                completed == task_count) {
+                                run_state.failed.load(
+                                    std::memory_order_relaxed) ||
+                                run_state.completed == task_count) {
                                 return;
                             }
                             while (!ready.empty()) {
@@ -453,7 +474,6 @@ private:
                                 if (states[candidate] != TaskState::ready) {
                                     continue;
                                 }
-                                observer.scheduler_probe();
                                 std::size_t blockers{};
                                 for (const auto key :
                                      metadata[candidate].keys) {
@@ -468,7 +488,7 @@ private:
                                     states[candidate] =
                                         TaskState::conflict_wait;
                                     if constexpr (Observer::enabled) {
-                                        deferrals.fetch_add(
+                                        run_state.deferrals.fetch_add(
                                             1, std::memory_order_relaxed);
                                     }
                                     continue;
@@ -480,7 +500,7 @@ private:
                                     admission_waiters.defer(
                                         candidate, requests[candidate]);
                                     if constexpr (Observer::enabled) {
-                                        deferrals.fetch_add(
+                                        run_state.deferrals.fetch_add(
                                             1, std::memory_order_relaxed);
                                     }
                                     continue;
@@ -489,27 +509,54 @@ private:
                                      metadata[candidate].keys) {
                                     active_keys[key] = true;
                                 }
-                                states[candidate] = TaskState::running;
-                                ++running;
+                                states[candidate] = TaskState::claimed;
+                                ++run_state.active;
                                 selected = candidate;
                                 break;
                             }
                             if (selected != task_count) break;
-                            if (running == 0) {
-                                failed.store(true, std::memory_order_relaxed);
-                                scheduler_changed.notify_all();
+                            if (run_state.active == 0) {
+                                run_state.failed.store(
+                                    true, std::memory_order_relaxed);
+                                run_state.changed.notify_all();
                                 throw std::logic_error(
                                     "constrained tasks cannot make progress");
                             }
-                            const auto observed_epoch = completion_epoch;
-                            scheduler_changed.wait(lock, [&] {
+                            const auto observed_epoch =
+                                run_state.completion_epoch;
+                            run_state.changed.wait(lock, [&] {
                                 return active_token.stop_requested() ||
-                                    failed.load(std::memory_order_relaxed) ||
-                                    completed == task_count ||
+                                    run_state.failed.load(
+                                        std::memory_order_relaxed) ||
+                                    run_state.completed == task_count ||
                                     !ready.empty() ||
-                                    completion_epoch != observed_epoch;
+                                    run_state.completion_epoch !=
+                                        observed_epoch;
                             });
                         }
+                    }
+
+                    bool canceled_before_start = false;
+                    {
+                        std::lock_guard lock(run_state.mutex);
+                        if (active_token.stop_requested() ||
+                            run_state.failed.load(std::memory_order_relaxed)) {
+                            release_task(
+                                selected, metadata, requests, admission,
+                                active_keys, conflict_waiters, blocker_count,
+                                states, push_ready);
+                            states[selected] = TaskState::canceled;
+                            --run_state.active;
+                            ++run_state.completion_epoch;
+                            requeue_admission_waiters();
+                            canceled_before_start = true;
+                        } else {
+                            states[selected] = TaskState::running;
+                        }
+                    }
+                    if (canceled_before_start) {
+                        run_state.changed.notify_all();
+                        return;
                     }
 
                     observer.task_start(worker.slot);
@@ -517,48 +564,55 @@ private:
                         invoke_execute(
                             execute, selected, worker.slot, active_token);
                     } catch (...) {
-                        observer.task_finish(worker.slot);
-                        failed.store(true, std::memory_order_relaxed);
+                        observer.task_finish(
+                            worker.slot, run_policy::TaskOutcome::failed);
+                        run_state.failed.store(
+                            true, std::memory_order_relaxed);
                         {
-                            std::lock_guard lock(scheduler_mutex);
+                            std::lock_guard lock(run_state.mutex);
                             release_task(
                                 selected, metadata, requests, admission,
                                 active_keys, conflict_waiters, blocker_count,
                                 states, push_ready);
-                            --running;
-                            ++completion_epoch;
+                            states[selected] = TaskState::failed;
+                            --run_state.active;
+                            ++run_state.completion_epoch;
                             requeue_admission_waiters();
                         }
-                        scheduler_changed.notify_all();
+                        run_state.changed.notify_all();
                         throw;
                     }
-                    observer.task_finish(worker.slot);
+                    observer.task_finish(
+                        worker.slot, run_policy::TaskOutcome::completed);
                     {
-                        std::lock_guard lock(scheduler_mutex);
+                        std::lock_guard lock(run_state.mutex);
                         release_task(
                             selected, metadata, requests, admission,
                             active_keys, conflict_waiters, blocker_count,
                             states, push_ready);
                         states[selected] = TaskState::complete;
-                        --running;
-                        ++completed;
-                        ++completion_epoch;
+                        --run_state.active;
+                        ++run_state.completed;
+                        ++run_state.completion_epoch;
                         requeue_admission_waiters();
                     }
-                    scheduler_changed.notify_all();
+                    run_state.changed.notify_all();
                 }
             }, token);
             observer.execute_finish();
         } catch (...) {
             observer.execute_finish();
+            normalize_unfinished();
             throw;
         }
 
-        if (completed != task_count) throw run_policy::Canceled{};
+        if (run_state.completed != task_count) {
+            normalize_unfinished();
+            throw run_policy::Canceled{};
+        }
         ::paralance::task_set::fixed::ConstrainedRunReport report;
         if constexpr (Observer::enabled) {
-            static_cast<run_policy::RunReport&>(report) = observer.finish();
-            report.constraint_deferrals = deferrals.load(
+            report.constraint_deferrals = run_state.deferrals.load(
                 std::memory_order_relaxed);
             if constexpr (requires { admission.peak_units(); }) {
                 report.peak_resource_units = admission.peak_units();
@@ -604,6 +658,7 @@ private:
     std::vector<bool> active_keys_;
     std::vector<std::uint64_t> normalized_keys_scratch_;
     std::uint64_t metadata_generation_{};
+    std::atomic_flag active_run_ = ATOMIC_FLAG_INIT;
 
 };
 

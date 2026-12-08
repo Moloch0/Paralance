@@ -30,7 +30,7 @@ auto map_ordered(
     ::paralance::run(
         workers, AtomicChunks{count, grain, 1},
         [&](std::size_t index, backend::Worker worker,
-            run_policy::CancellationToken active_token) {
+            const run_policy::CancellationToken& active_token) {
             slots[index].emplace(
                 ::paralance::detail::invoke_task_index(
                     map, index, worker, active_token));
@@ -58,7 +58,7 @@ T reduce_deterministic(
     ::paralance::run(
         workers, AtomicChunks{chunks, 1, 1},
         [&](std::size_t chunk, backend::Worker worker,
-            run_policy::CancellationToken active_token) {
+            const run_policy::CancellationToken& active_token) {
             const auto begin = chunk * grain;
             const auto end = begin + std::min(grain, count - begin);
             auto mapped = [&](std::size_t index) -> T {

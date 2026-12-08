@@ -95,15 +95,16 @@ private:
 #endif
 };
 
-class OpenMPEpochState {
+class OpenMPRegionState {
 public:
     using JobInvoker = void (*)(void*, std::size_t);
 
-    explicit OpenMPEpochState(::paralance::detail::RunContext& run) noexcept
+    explicit OpenMPRegionState(
+        ::paralance::detail::ExecutionStopState& run) noexcept
         : run_(&run), token_(run.token()) {}
 
-    OpenMPEpochState(const OpenMPEpochState&) = delete;
-    OpenMPEpochState& operator=(const OpenMPEpochState&) = delete;
+    OpenMPRegionState(const OpenMPRegionState&) = delete;
+    OpenMPRegionState& operator=(const OpenMPRegionState&) = delete;
 
     void set_worker_count(std::uint32_t count) noexcept {
         worker_count_ = count;
@@ -127,8 +128,8 @@ public:
         using Job = std::remove_reference_t<Function>;
         job_context_ = const_cast<void*>(
             static_cast<const void*>(std::addressof(function)));
-        job_invoker_ = [](void* context, std::size_t worker) {
-            std::invoke(*static_cast<Job*>(context), worker);
+        job_invoker_ = [](void* job_context, std::size_t worker) {
+            std::invoke(*static_cast<Job*>(job_context), worker);
         };
         stopping_ = false;
         collective_active_ = true;
@@ -143,7 +144,6 @@ public:
         job_invoker_ = nullptr;
         job_context_ = nullptr;
         run_->rethrow_if_exception();
-        token_.throw_if_stop_requested();
     }
 
     void worker_loop(std::size_t worker) noexcept {
@@ -180,7 +180,7 @@ private:
         }
     }
 
-    ::paralance::detail::RunContext* run_{};
+    ::paralance::detail::ExecutionStopState* run_{};
     run_policy::CancellationToken token_;
     void* job_context_{};
     JobInvoker job_invoker_{};

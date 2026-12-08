@@ -20,7 +20,6 @@ void atomic_indices(
     Observer& observer,
     Function& function,
     run_policy::CancellationToken token) {
-    observer.batch_start();
     if (tasks.count == 0) return;
     const auto grain = std::max<std::size_t>(1, tasks.grain);
     std::atomic<std::size_t> next{0};
@@ -42,7 +41,6 @@ void atomic_indices(
                     if (begin >= tasks.count) return;
                     const auto end = begin + std::min(
                         grain, tasks.count - begin);
-                    observer.scheduler_probe();
                     for (auto index = begin; index < end; ++index) {
                         if (active_token.stop_requested()) return;
                         observer.task_start(worker.slot);
@@ -50,10 +48,12 @@ void atomic_indices(
                             ::paralance::detail::invoke_task_index(
                                 function, index, worker, active_token);
                         } catch (...) {
-                            observer.task_finish(worker.slot);
+                            observer.task_finish(
+                                worker.slot, run_policy::TaskOutcome::failed);
                             throw;
                         }
-                        observer.task_finish(worker.slot);
+                        observer.task_finish(
+                            worker.slot, run_policy::TaskOutcome::completed);
                         ++locally_completed;
                     }
                 }
@@ -76,7 +76,6 @@ void atomic_ranges(
     Observer& observer,
     Function& function,
     run_policy::CancellationToken token) {
-    observer.batch_start();
     if (tasks.count == 0) return;
     const auto grain = std::max<std::size_t>(1, tasks.grain);
     const auto chunks = ::paralance::detail::chunk_count(tasks.count, grain);
@@ -97,10 +96,10 @@ void atomic_ranges(
                     std::size_t chunk{};
                     if (!::paralance::detail::claim_next(
                             next, chunks, chunk)) return;
+                    if (active_token.stop_requested()) return;
                     const auto begin = chunk * grain;
                     const auto end = begin + std::min(
                         grain, tasks.count - begin);
-                    observer.scheduler_probe();
                     observer.task_start(worker.slot);
                     try {
                         ::paralance::detail::invoke_task_range(
@@ -108,10 +107,12 @@ void atomic_ranges(
                             ::paralance::task_set::fixed::Range{begin, end},
                             worker, active_token);
                     } catch (...) {
-                        observer.task_finish(worker.slot);
+                        observer.task_finish(
+                            worker.slot, run_policy::TaskOutcome::failed);
                         throw;
                     }
-                    observer.task_finish(worker.slot);
+                    observer.task_finish(
+                        worker.slot, run_policy::TaskOutcome::completed);
                     ++locally_completed;
                 }
             },
