@@ -35,7 +35,7 @@ endif()
 
 string(
     REGEX MATCH
-    "^[0-9]+(\\.[0-9]+){0,3}"
+    "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?(\\.[0-9]+)?"
     PARALANCE_CMAKE_VERSION
     "${PARALANCE_VERSION}")
 if(NOT PARALANCE_CMAKE_VERSION)
