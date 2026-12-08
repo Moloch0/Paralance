@@ -1,24 +1,48 @@
 cmake_minimum_required(VERSION 3.26)
 
-file(
-    STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml"
-    PARALANCE_VERSION_DECLARATION
-    REGEX "^[ \t]*version[ \t]*="
-    LIMIT_COUNT 1)
-if(NOT PARALANCE_VERSION_DECLARATION)
-    message(FATAL_ERROR "Paralance version is missing from pyproject.toml")
-endif()
-string(
-    REGEX REPLACE
-    "^[ \t]*version[ \t]*=[ \t]*['\"]([^'\"]+)['\"].*$"
-    "\\1"
+set(
     PARALANCE_VERSION
-    "${PARALANCE_VERSION_DECLARATION}")
-if(PARALANCE_VERSION STREQUAL PARALANCE_VERSION_DECLARATION)
-    message(FATAL_ERROR "Could not parse Paralance version from pyproject.toml")
+    ""
+    CACHE STRING
+    "Paralance package version for a direct CMake build")
+if(NOT PARALANCE_VERSION AND DEFINED SKBUILD_PROJECT_VERSION)
+    set(PARALANCE_VERSION "${SKBUILD_PROJECT_VERSION}")
+endif()
+if(NOT PARALANCE_VERSION)
+    find_package(Git QUIET)
+    if(Git_FOUND)
+        execute_process(
+            COMMAND
+                "${GIT_EXECUTABLE}" describe --tags --abbrev=0
+                --match "v[0-9]*"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE PARALANCE_GIT_VERSION_RESULT
+            OUTPUT_VARIABLE PARALANCE_GIT_VERSION
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+        if(PARALANCE_GIT_VERSION_RESULT EQUAL 0)
+            string(REGEX REPLACE "^v" "" PARALANCE_VERSION "${PARALANCE_GIT_VERSION}")
+        endif()
+    endif()
+endif()
+if(NOT PARALANCE_VERSION)
+    set(PARALANCE_VERSION "0.0.0")
+    message(
+        STATUS
+        "No release tag was found; direct CMake package metadata uses 0.0.0. "
+        "Pass -DPARALANCE_VERSION=<version> to override it.")
 endif()
 
-project(Paralance VERSION "${PARALANCE_VERSION}" LANGUAGES CXX)
+string(
+    REGEX MATCH
+    "^[0-9]+(\\.[0-9]+){0,3}"
+    PARALANCE_CMAKE_VERSION
+    "${PARALANCE_VERSION}")
+if(NOT PARALANCE_CMAKE_VERSION)
+    message(FATAL_ERROR "Invalid Paralance package version: ${PARALANCE_VERSION}")
+endif()
+
+project(Paralance VERSION "${PARALANCE_CMAKE_VERSION}" LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -85,7 +109,7 @@ configure_package_config_file(
     INSTALL_DESTINATION ${PARALANCE_INSTALL_CMAKEDIR})
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceConfigVersion.cmake
-    VERSION ${PARALANCE_VERSION}
+    VERSION ${PARALANCE_CMAKE_VERSION}
     COMPATIBILITY SameMinorVersion)
 install(
     FILES
@@ -100,7 +124,7 @@ configure_package_config_file(
     INSTALL_DESTINATION ${PARALANCE_PROGRESS_INSTALL_CMAKEDIR})
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceProgressConfigVersion.cmake
-    VERSION ${PARALANCE_VERSION}
+    VERSION ${PARALANCE_CMAKE_VERSION}
     COMPATIBILITY SameMinorVersion)
 install(
     FILES
@@ -116,7 +140,7 @@ configure_package_config_file(
     INSTALL_DESTINATION ${PARALANCE_OPENMP_INSTALL_CMAKEDIR})
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/ParalanceOpenMPConfigVersion.cmake
-    VERSION ${PARALANCE_VERSION}
+    VERSION ${PARALANCE_CMAKE_VERSION}
     COMPATIBILITY SameMinorVersion)
 install(
     FILES

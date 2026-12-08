@@ -1,10 +1,10 @@
 [build-system]
-requires = ["scikit-build-core>=1.0"]
+requires = ["scikit-build-core>=1.0", "setuptools-scm>=9.2"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "paralance"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Cost-aware concurrency for local, cluster, and C++ workloads."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,16 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/Moloch0/Paralance"
 Issues = "https://github.com/Moloch0/Paralance/issues"
+
+[[tool.dynamic-metadata]]
+provider = "scikit_build_core.metadata.setuptools_scm"
+
+[tool.setuptools_scm]
+version_scheme = "calver-by-date"
+
+[tool.setuptools_scm.tag]
+prefix = "v"
+strict = true
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"

@@ -11,7 +11,7 @@ headers and installed CMake package metadata. Ninja is the preferred local
 executor, but it is not part of Paralance's public package contract.
 
 ```bash
-python -m pip install .
+pip install .
 ```
 
 The Python wheel also installs Paralance's C++ headers and CMake package
@@ -22,9 +22,9 @@ For an editable development install:
 
 ```bash
 conda activate lightning_env
-python -m pip install "scikit-build-core>=1.0" "cmake>=3.26" "ninja>=1.11" build
+pip install "scikit-build-core>=1.0" "setuptools-scm>=9.2" "cmake>=3.26" "ninja>=1.11" build
 unset CMAKE_ARGS
-python -m pip install --no-build-isolation -e .
+pip install --no-build-isolation -e .
 ```
 
 Python source changes are visible immediately through the editable install.
@@ -46,6 +46,14 @@ python -m build -Ccmake.build-type=Release
 Inspect and install the resulting artifacts in a clean environment before a
 release. In particular, verify the Python package, `py.typed`, C++ headers, and
 the `Paralance`, `ParalanceOpenMP`, and `ParalanceProgress` CMake packages.
+
+Release versions use `setuptools-scm` with the `calver-by-date` scheme. An exact
+tag such as `v2026.12.8` produces version `2026.12.8`; the publish workflow
+rejects tags that do not match the resolved version. The tag is therefore the
+release version authority, while installed Python code reads the resulting
+distribution metadata. Direct CMake consumers normally receive the resolved
+version from scikit-build-core; standalone source-tree configuration may pass
+`-DPARALANCE_VERSION=<version>` explicitly.
 
 ```python
 from paralance import OrderedProcessor
