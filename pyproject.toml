@@ -37,6 +37,7 @@ minimum-version = "build-system.requires"
 build-dir = "build/scikit/{wheel_tag}/{build_type}"
 wheel.packages = ["src/paralance"]
 wheel.py-api = "py3"
+wheel.platlib = false
 cmake.version = "CMakeLists.txt"
 ninja.version = ">=1.11"
 ninja.make-fallback = false

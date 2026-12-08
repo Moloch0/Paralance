@@ -182,6 +182,7 @@ jobs:
         with:
           packages-dir: release/dist
           password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false
 
   verify:
     needs: [check-release, build-distributions, publish]
